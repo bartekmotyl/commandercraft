@@ -31,7 +31,7 @@ every pull request, and builds the release packages for pushes to `main`.
 
 - Two panels with tabs and a draggable splitter (double-click it for half and half); bookmarks; drive / volume menu; typed paths (click the path bar)
 - Columns Name / Ext / Size / Date, click a header to sort (again to reverse); marked files get a highlighted row
-- Copy / move (background, with progress, cancel and overwrite option), rename, new folder, delete to trash or permanently
+- Copy / move (background, with progress and cancel), rename, new folder, delete to trash or permanently. When a file exists you choose Overwrite / Overwrite all / Skip / Skip all / Cancel; when something fails, Retry / Skip / Skip all / Cancel (also for extracting archives)
 - Archives: zip, tar, tar.gz/tgz, tar.bz2/tbz2, tar.xz/txz, gz, bz2, xz — enter them like folders, copy out of them, open files inside them, extract whole archives (optionally each into its own folder)
 - Internal viewer (F3) and quick view (Ctrl+Q): text with automatic encoding detection (BOM, UTF-8, UTF-16, legacy code pages, Shift_JIS, GBK, …) or hex; monospace and wrap toggles
 - Panels refresh by themselves when their folders change on disk

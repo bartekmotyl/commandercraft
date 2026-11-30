@@ -449,12 +449,20 @@ impl CommanderApp {
     fn job_ui(&mut self, ctx: &egui::Context) {
         let Some((job, _)) = &self.job else { return };
         if let Some(report) = job.take_result() {
+            let skipped_by_user = job.skipped_by_user();
             if let Some((_, kind)) = self.job.take() {
-                self.finish_job(report, kind);
+                self.finish_job(report, kind, skipped_by_user);
             }
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        // A question from the operation: it waits until it is answered.
+        if let Some(q) = job.question() {
+            if let Some(answer) = question_ui(ctx, &job.title, &q) {
+                job.answer(answer);
+            }
+            return;
+        }
         if job.started.elapsed() < Duration::from_millis(250) {
             return; // quick operations finish without a flash of the dialog
         }
@@ -485,4 +493,80 @@ impl CommanderApp {
             }
         });
     }
+}
+
+/// The running operation's question; `Some` once the user answered.
+/// Esc cancels; a click outside does nothing (an accidental click must not cancel a long copy).
+fn question_ui(ctx: &egui::Context, title: &str, q: &crate::jobs::Question) -> Option<crate::jobs::Answer> {
+    use crate::jobs::{Answer, Question};
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("cc_question")).show(ctx, |ui| {
+        ui.set_width(520.0);
+        let (escape, enter) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
+        match q {
+            Question::Conflict(c) => {
+                ui.heading("File already exists");
+                ui.label(RichText::new(c.target.display().to_string()).strong());
+                ui.add_space(6.0);
+                let date = |t: Option<std::time::SystemTime>| {
+                    t.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default()
+                };
+                let size =
+                    |s: Option<u64>| s.map(|s| format!("{} bytes", commandercraft_core::format_bytes_grouped(s))).unwrap_or_default();
+                let newer = match (c.target_modified, c.source_modified) {
+                    (Some(t), Some(s)) if s > t => Some(false),
+                    (Some(t), Some(s)) if t > s => Some(true),
+                    _ => None,
+                };
+                let mark = |is_newer: bool| if is_newer { "  (newer)" } else { "" };
+                egui::Grid::new("cc_conflict").num_columns(3).spacing([16.0, 4.0]).show(ui, |ui| {
+                    ui.label("Existing");
+                    ui.label(size(c.target_size));
+                    ui.label(format!("{}{}", date(c.target_modified), mark(newer == Some(true))));
+                    ui.end_row();
+                    ui.label("Replace with");
+                    ui.label(size(c.source_size));
+                    ui.label(format!("{}{}", date(c.source_modified), mark(newer == Some(false))));
+                    ui.end_row();
+                });
+                ui.label(RichText::new(format!("from {}", c.source)).small().weak());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (label, a) in [
+                        ("Overwrite", Answer::Overwrite),
+                        ("Overwrite all", Answer::OverwriteAll),
+                        ("Skip", Answer::Skip),
+                        ("Skip all", Answer::SkipAll),
+                        ("Cancel", Answer::Cancel),
+                    ] {
+                        if ui.button(label).clicked() {
+                            answer = Some(a);
+                        }
+                    }
+                });
+            }
+            Question::Error { what, message } => {
+                ui.heading(format!("Problem while {}", title.to_lowercase()));
+                ui.label(RichText::new(what.as_str()).strong());
+                ui.label(RichText::new(message.as_str()).color(ui.visuals().error_fg_color));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (label, a) in
+                        [("Retry", Answer::Retry), ("Skip", Answer::Skip), ("Skip all", Answer::SkipAll), ("Cancel", Answer::Cancel)]
+                    {
+                        if ui.button(label).clicked() {
+                            answer = Some(a);
+                        }
+                    }
+                });
+                if enter {
+                    answer = answer.or(Some(Answer::Retry));
+                }
+            }
+        }
+        if escape {
+            answer = answer.or(Some(Answer::Cancel));
+        }
+    });
+    answer
 }

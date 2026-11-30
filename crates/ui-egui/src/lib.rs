@@ -284,7 +284,7 @@ impl CommanderApp {
         self.temp_counter += 1;
         let dir = temp_root().join(format!("{}-{}", std::process::id(), self.temp_counter));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let report = archive::extract(archive_path, &[item.to_string()], &dir, true, &mut NoProgress);
+        let report = archive::extract(archive_path, &[item.to_string()], &dir, &mut NoProgress);
         if !report.errors.is_empty() {
             return Err(report.errors.join("\n"));
         }
@@ -329,6 +329,10 @@ impl CommanderApp {
         self.active
     }
     /// A file operation is running.
+    /// A file operation is waiting for an answer (a file exists, or something failed).
+    pub fn asking(&self) -> bool {
+        self.job.as_ref().is_some_and(|(j, _)| j.question().is_some())
+    }
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }

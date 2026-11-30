@@ -464,3 +464,100 @@ fn quick_bookmarks_adds_the_current_folder() {
     assert_eq!(h.state().settings().bookmarks.len(), 2);
     assert_eq!(h.state().settings().bookmarks[1].path, left.join("sub"));
 }
+
+fn wait_for_question(h: &mut Harness<'_, CommanderApp>) {
+    let start = Instant::now();
+    while !h.state().asking() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no question was asked");
+        std::thread::sleep(Duration::from_millis(20));
+        h.step();
+    }
+    h.run_steps(2);
+}
+
+fn click(h: &mut Harness<'_, CommanderApp>, label: &str) {
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+#[test]
+fn copy_onto_existing_files_asks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    fs::write(root.join("right/a.txt"), b"old a").unwrap();
+    fs::write(root.join("right/b.md"), b"old b").unwrap();
+    let mut h = harness(root);
+    h.run_steps(3);
+
+    // F5 on a.txt: the copy stops and asks; Overwrite replaces it.
+    select(&mut h, "a.txt");
+    key(&mut h, Key::F5);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    wait_for_question(&mut h);
+    snapshot(&mut h, "22-file-exists");
+    click(&mut h, "Overwrite");
+    wait_idle(&mut h);
+    assert_eq!(fs::read(root.join("right/a.txt")).unwrap(), b"alpha");
+
+    // Both files again: "Skip all" keeps both without asking twice.
+    fs::write(root.join("right/a.txt"), b"old a").unwrap();
+    select(&mut h, "a.txt");
+    key(&mut h, Key::Space);
+    key(&mut h, Key::Space);
+    key(&mut h, Key::F5);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    wait_for_question(&mut h);
+    click(&mut h, "Skip all");
+    wait_idle(&mut h);
+    assert!(!h.state().asking());
+    assert_eq!(fs::read(root.join("right/a.txt")).unwrap(), b"old a");
+    assert_eq!(fs::read(root.join("right/b.md")).unwrap(), b"old b");
+    assert!(h.state().status().contains("kept 2 existing"), "{}", h.state().status());
+
+    // "Overwrite all": both replaced, one question.
+    select(&mut h, "a.txt");
+    key(&mut h, Key::Space);
+    key(&mut h, Key::Space);
+    key(&mut h, Key::F5);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    wait_for_question(&mut h);
+    click(&mut h, "Overwrite all");
+    wait_idle(&mut h);
+    assert_eq!(fs::read(root.join("right/b.md")).unwrap(), b"bravo bravo");
+    assert_eq!(fs::read(root.join("right/a.txt")).unwrap(), b"alpha");
+}
+
+#[test]
+fn failure_asks_retry_skip_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root);
+    // A read-only file on the right: overwriting it fails.
+    let locked = root.join("right/a.txt");
+    fs::write(&locked, b"locked").unwrap();
+    let mut perm = fs::metadata(&locked).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&locked, perm).unwrap();
+    let mut h = harness(root);
+    h.run_steps(3);
+
+    select(&mut h, "a.txt");
+    key(&mut h, Key::F5);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    wait_for_question(&mut h);
+    click(&mut h, "Overwrite");
+    // Writing fails: Retry / Skip / Skip all / Cancel.
+    wait_for_question(&mut h);
+    snapshot(&mut h, "23-copy-failed");
+    click(&mut h, "Skip");
+    wait_idle(&mut h);
+    assert_eq!(fs::read(&locked).unwrap(), b"locked");
+    assert!(!h.state().has_dialog(), "a failure the user skipped is not listed again");
+    assert!(h.state().status().contains("1 failed"), "{}", h.state().status());
+}
