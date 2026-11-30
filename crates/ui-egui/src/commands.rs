@@ -295,7 +295,7 @@ impl CommanderApp {
                 Sources::Archive { archive, items: targets.iter().map(|e| archive::join(&inner, &e.name)).collect() }
             }
         };
-        let d = Dialog::Transfer { mv, sources, summary: describe(&targets), dest: dest.display().to_string(), overwrite: false };
+        let d = Dialog::Transfer { mv, sources, summary: describe(&targets), dest: dest.display().to_string() };
         self.open_dialog(d);
     }
 
@@ -316,7 +316,7 @@ impl CommanderApp {
             [one] => format!("\"{}\"", one.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
             many => format!("{} archives", many.len()),
         };
-        let d = Dialog::Extract { own_folder: archives.len() > 1, archives, summary, dest: dest.display().to_string(), overwrite: false };
+        let d = Dialog::Extract { own_folder: archives.len() > 1, archives, summary, dest: dest.display().to_string() };
         self.open_dialog(d);
     }
 
@@ -349,27 +349,27 @@ impl CommanderApp {
         let hidden = self.hidden();
         let a = self.active;
         match dialog {
-            Dialog::Transfer { mv, sources, dest, overwrite, .. } => {
+            Dialog::Transfer { mv, sources, dest, .. } => {
                 let dest = PathBuf::from(dest.trim());
                 if !dest.is_dir() {
                     return self.message("Copy", format!("The target folder does not exist:\n{}", dest.display()));
                 }
                 let ctx = ctx.clone();
                 let (verb, job) = match sources {
-                    Sources::Local(paths) if mv => ("Moved", Job::spawn("Moving", ctx, move |r| ops::move_to(&paths, &dest, overwrite, r))),
-                    Sources::Local(paths) => ("Copied", Job::spawn("Copying", ctx, move |r| ops::copy(&paths, &dest, overwrite, r))),
+                    Sources::Local(paths) if mv => ("Moved", Job::spawn("Moving", ctx, move |r| ops::move_to(&paths, &dest, r))),
+                    Sources::Local(paths) => ("Copied", Job::spawn("Copying", ctx, move |r| ops::copy(&paths, &dest, r))),
                     Sources::Archive { archive, items } => {
-                        ("Extracted", Job::spawn("Extracting", ctx, move |r| archive::extract(&archive, &items, &dest, overwrite, r)))
+                        ("Extracted", Job::spawn("Extracting", ctx, move |r| archive::extract(&archive, &items, &dest, r)))
                     }
                 };
                 self.job = Some((job, JobKind::Transfer { verb, source_side: a }));
             }
-            Dialog::Extract { archives, dest, own_folder, overwrite, .. } => {
+            Dialog::Extract { archives, dest, own_folder, .. } => {
                 let dest = PathBuf::from(dest.trim());
                 if let Err(e) = std::fs::create_dir_all(&dest) {
                     return self.message("Extract", format!("{}: {e}", dest.display()));
                 }
-                let job = Job::spawn("Extracting", ctx.clone(), move |r| archive::extract_all(&archives, &dest, own_folder, overwrite, r));
+                let job = Job::spawn("Extracting", ctx.clone(), move |r| archive::extract_all(&archives, &dest, own_folder, r));
                 self.job = Some((job, JobKind::Extract));
             }
             Dialog::Delete { paths, permanent, .. } => {
@@ -414,7 +414,8 @@ impl CommanderApp {
         }
     }
 
-    pub(crate) fn finish_job(&mut self, report: Report, kind: JobKind) {
+    /// `skipped_by_user`: failures the user already saw and chose to skip (not listed again).
+    pub(crate) fn finish_job(&mut self, report: Report, kind: JobKind, skipped_by_user: usize) {
         let verb = match kind {
             JobKind::Transfer { verb, source_side } => {
                 if report.errors.is_empty() && !report.cancelled {
@@ -428,12 +429,15 @@ impl CommanderApp {
         self.refresh_all();
         let mut msg = format!("{verb} {} file{}", report.files, if report.files == 1 { "" } else { "s" });
         if report.skipped > 0 {
-            msg += &format!(", skipped {} that already exist", report.skipped);
+            msg += &format!(", kept {} existing", report.skipped);
+        }
+        if !report.errors.is_empty() {
+            msg += &format!(", {} failed", report.errors.len());
         }
         if report.cancelled {
             msg += " — cancelled";
         }
-        if report.errors.is_empty() {
+        if report.errors.len() <= skipped_by_user {
             self.status = msg;
         } else {
             let mut text = format!("{msg}.\n\n{} problem(s):\n", report.errors.len());

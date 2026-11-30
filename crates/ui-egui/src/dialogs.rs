@@ -25,14 +25,12 @@ pub enum Dialog {
         sources: Sources,
         summary: String,
         dest: String,
-        overwrite: bool,
     },
     Extract {
         archives: Vec<PathBuf>,
         summary: String,
         dest: String,
         own_folder: bool,
-        overwrite: bool,
     },
     Mkdir {
         dir: PathBuf,
@@ -91,14 +89,14 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, fresh: bool, env: Env<'_>)
         let enter = ui.input(|i| i.key_pressed(Key::Enter));
         let mut out = Outcome::Open;
         match dialog {
-            Dialog::Transfer { mv, summary, dest, overwrite, .. } => {
+            Dialog::Transfer { mv, summary, dest, .. } => {
                 ui.heading(if *mv { "Move" } else { "Copy" });
                 ui.label(format!("{} {summary} to:", if *mv { "Move" } else { "Copy" }));
                 text_field(ui, dest, fresh, None);
-                ui.checkbox(overwrite, "Overwrite existing files");
+                ui.label(RichText::new("If a file already exists you will be asked what to do.").small().weak());
                 out = buttons(ui, if *mv { "Move" } else { "Copy" }, enter);
             }
-            Dialog::Extract { summary, dest, own_folder, overwrite, archives } => {
+            Dialog::Extract { summary, dest, own_folder, archives } => {
                 ui.heading("Extract");
                 ui.label(format!("Extract {summary} to:"));
                 text_field(ui, dest, fresh, None);
@@ -109,7 +107,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, fresh: bool, env: Env<'_>)
                     true,
                     format!("Into a folder named after each archive  ({example}{}…)", std::path::MAIN_SEPARATOR),
                 );
-                ui.checkbox(overwrite, "Overwrite existing files");
+                ui.label(RichText::new("If a file already exists you will be asked what to do.").small().weak());
                 out = buttons(ui, "Extract", enter);
             }
             Dialog::Mkdir { dir, name } => {

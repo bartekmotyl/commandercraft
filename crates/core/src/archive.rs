@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::Entry;
-use crate::ops::{Report, Reporter, copy_stream};
+use crate::ops::{Attempt, Conflict, Report, Reporter, attempt, copy_stream, resolve_conflict};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -341,87 +341,111 @@ pub fn base_name(path: &Path) -> String {
 }
 
 /// Extract whole archives into `dest`; with `own_folder`, each into `dest/<archive base name>`.
-pub fn extract_all(archives: &[std::path::PathBuf], dest: &Path, own_folder: bool, overwrite: bool, r: &mut dyn Reporter) -> Report {
+pub fn extract_all(archives: &[std::path::PathBuf], dest: &Path, own_folder: bool, r: &mut dyn Reporter) -> Report {
     let mut report = Report::default();
     for a in archives {
         if r.cancelled() {
             report.cancelled = true;
+        }
+        if report.cancelled {
             break;
         }
         let target = if own_folder { dest.join(base_name(a)) } else { dest.to_path_buf() };
-        if let Err(e) = fs::create_dir_all(&target) {
-            report.errors.push(format!("{}: {e}", target.display()));
+        if !matches!(attempt(r, &mut report, &target, |_| fs::create_dir_all(&target)), Attempt::Done(())) {
             continue;
         }
-        let items: Vec<String> = match index(a) {
-            Ok(idx) => idx.list("").into_iter().map(|e| e.name).collect(),
-            Err(e) => {
-                report.errors.push(format!("{}: {e}", a.display()));
-                continue;
-            }
+        let items: Vec<String> = match attempt(r, &mut report, a, |_| index(a)) {
+            Attempt::Done(idx) => idx.list("").into_iter().map(|e| e.name).collect(),
+            _ => continue,
         };
-        report.merge(extract(a, &items, &target, overwrite, r));
+        report.merge(extract(a, &items, &target, r));
     }
     report
 }
 
-/// Extract `items` (paths inside the archive, files or folders) into the folder `dest`.
-/// Existing files are skipped unless `overwrite`.
-pub fn extract(archive: &Path, items: &[String], dest: &Path, overwrite: bool, reporter: &mut dyn Reporter) -> Report {
+/// Extract `items` (paths inside the archive, files or folders) into the folder `dest`. Existing
+/// files are asked about ([`Reporter::conflict`]); failing to create a file can be retried
+/// ([`Reporter::error`]). A member that fails while being read is skipped and listed: the archive
+/// is read as a stream, so it cannot be read again.
+pub fn extract(archive: &Path, items: &[String], dest: &Path, reporter: &mut dyn Reporter) -> Report {
     let mut report = Report::default();
-    if let Err(e) = extract_inner(archive, items, dest, overwrite, reporter, &mut report) {
+    if let Err(e) = extract_inner(archive, items, dest, reporter, &mut report) {
         report.errors.push(format!("{}: {e}", archive.display()));
     }
     report
 }
 
-fn extract_inner(
-    archive: &Path,
-    items: &[String],
-    dest: &Path,
-    overwrite: bool,
-    r: &mut dyn Reporter,
-    report: &mut Report,
-) -> io::Result<()> {
+fn extract_inner(archive: &Path, items: &[String], dest: &Path, r: &mut dyn Reporter, report: &mut Report) -> io::Result<()> {
     let index = index(archive)?;
     let (files, bytes) = index.totals(items);
     r.totals(files, bytes);
     // Folders first, so empty ones are created too.
-    for (e, target) in index.selection(items).filter(|(e, _)| e.is_dir) {
+    for (_, target) in index.selection(items).filter(|(e, _)| e.is_dir) {
         let out = dest.join(&target);
-        match fs::create_dir_all(&out) {
-            Ok(()) => report.dirs += 1,
-            Err(err) => report.errors.push(format!("{}: {err}", e.path)),
+        match attempt(r, report, &out, |_| fs::create_dir_all(&out)) {
+            Attempt::Done(()) => report.dirs += 1,
+            Attempt::Skipped => {}
+            Attempt::Cancelled => return Ok(()),
         }
     }
-    let write = |target: &str,
-                 modified: Option<SystemTime>,
-                 reader: &mut dyn Read,
-                 r: &mut dyn Reporter,
-                 report: &mut Report|
-     -> io::Result<bool> {
-        let out = dest.join(target);
-        r.file(target);
-        if out.exists() && !overwrite {
-            report.skipped += 1;
-            return Ok(true);
-        }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = File::create(&out)?;
-        let done = copy_stream(reader, &mut file, r)?;
-        if !done {
-            drop(file);
-            let _ = fs::remove_file(&out); // a cancelled, half-written file is useless
-            return Ok(false);
-        }
-        if let Some(t) = modified {
-            let _ = file.set_modified(t);
-        }
-        report.files += 1;
-        Ok(true)
-    };
+    // Write one member; false when the whole extraction is cancelled.
+    let write =
+        |target: &str, size: u64, modified: Option<SystemTime>, reader: &mut dyn Read, r: &mut dyn Reporter, report: &mut Report| -> bool {
+            if r.cancelled() {
+                report.cancelled = true;
+                return false;
+            }
+            let out = dest.join(target);
+            r.file(target);
+            if fs::symlink_metadata(&out).is_ok() {
+                if out.is_dir() {
+                    report.errors.push(format!("{}: a folder with this name exists", out.display()));
+                    return true;
+                }
+                let source =
+                    format!("{}{}{}", archive.display(), std::path::MAIN_SEPARATOR, target.replace('/', std::path::MAIN_SEPARATOR_STR));
+                match resolve_conflict(r, report, &Conflict::new(&out, source, Some(size), modified)) {
+                    Some(true) => {}
+                    Some(false) => {
+                        r.bytes(size);
+                        return true;
+                    }
+                    None => return false,
+                }
+            }
+            let create = |_: &mut dyn Reporter| {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                File::create(&out)
+            };
+            let mut file = match attempt(r, report, &out, create) {
+                Attempt::Done(f) => f,
+                Attempt::Skipped => return true,
+                Attempt::Cancelled => return false,
+            };
+            match copy_stream(reader, &mut file, r) {
+                Ok(true) => {
+                    if let Some(t) = modified {
+                        let _ = file.set_modified(t);
+                    }
+                    report.files += 1;
+                    true
+                }
+                Ok(false) => {
+                    drop(file);
+                    let _ = fs::remove_file(&out); // a cancelled, half-written file is useless
+                    report.cancelled = true;
+                    false
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = fs::remove_file(&out);
+                    report.errors.push(format!("{target}: {e}"));
+                    true
+                }
+            }
+        };
     match index.kind {
         Kind::Zip => {
             let mut zip = zip::ZipArchive::new(BufReader::new(File::open(archive)?)).map_err(zip_err)?;
@@ -436,20 +460,11 @@ fn extract_inner(
                 if f.is_dir() {
                     continue;
                 }
-                let Some(path) = normalize(f.name()) else {
-                    continue;
-                };
-                let Some(target) = target_for(&path, items) else {
-                    continue;
-                };
-                let modified = f.last_modified().and_then(zip_time);
-                match write(&target, modified, &mut f, r, report) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        report.cancelled = true;
-                        return Ok(());
-                    }
-                    Err(e) => report.errors.push(format!("{path}: {e}")),
+                let Some(path) = normalize(f.name()) else { continue };
+                let Some(target) = target_for(&path, items) else { continue };
+                let (size, modified) = (f.size(), f.last_modified().and_then(zip_time));
+                if !write(&target, size, modified, &mut f, r, report) {
+                    return Ok(());
                 }
             }
         }
@@ -461,16 +476,9 @@ fn extract_inner(
                 if e.is_dir {
                     continue;
                 }
-                let Some(target) = target_for(&e.path, items) else {
-                    continue;
-                };
-                match write(&target, e.modified, &mut item, r, report) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        report.cancelled = true;
-                        return Ok(());
-                    }
-                    Err(err) => report.errors.push(format!("{}: {err}", e.path)),
+                let Some(target) = target_for(&e.path, items) else { continue };
+                if !write(&target, e.size, e.modified, &mut item, r, report) {
+                    return Ok(());
                 }
             }
         }
@@ -478,14 +486,7 @@ fn extract_inner(
             let e = &index.entries[0];
             if let Some(target) = target_for(&e.path, items) {
                 let mut stream = decoder(archive, index.kind)?;
-                match write(&target, e.modified, &mut stream, r, report) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        report.cancelled = true;
-                        return Ok(());
-                    }
-                    Err(err) => report.errors.push(format!("{}: {err}", e.path)),
-                }
+                write(&target, e.size, e.modified, &mut stream, r, report);
             }
         }
     }
@@ -559,7 +560,7 @@ mod tests {
 
         let out = dir.path().join("out");
         fs::create_dir(&out).unwrap();
-        let rep = extract(&zip, &["docs".into(), "readme.txt".into(), "empty".into()], &out, false, &mut NoProgress);
+        let rep = extract(&zip, &["docs".into(), "readme.txt".into(), "empty".into()], &out, &mut NoProgress);
         assert!(rep.errors.is_empty(), "{:?}", rep.errors);
         assert_eq!(rep.files, 2);
         assert_eq!(fs::read_to_string(out.join("docs/2024/report.txt")).unwrap(), "report body");
@@ -567,7 +568,7 @@ mod tests {
         assert!(!dir.path().join("evil.txt").exists());
 
         // Again: everything exists, nothing overwritten.
-        let rep = extract(&zip, &["readme.txt".into()], &out, false, &mut NoProgress);
+        let rep = extract(&zip, &["readme.txt".into()], &out, &mut NoProgress);
         assert_eq!((rep.files, rep.skipped), (0, 1));
     }
 
@@ -581,11 +582,41 @@ mod tests {
         let main = &idx.list("src")[0];
         assert_eq!((main.name.as_str(), main.size), ("main.rs", 14));
 
-        let rep = extract(&tgz, &["src/main.rs".into()], dir.path(), false, &mut NoProgress);
+        let rep = extract(&tgz, &["src/main.rs".into()], dir.path(), &mut NoProgress);
         assert!(rep.errors.is_empty(), "{:?}", rep.errors);
         assert_eq!(fs::read_to_string(dir.path().join("main.rs")).unwrap(), "hello from tar");
         let mtime = fs::metadata(dir.path().join("main.rs")).unwrap().modified().unwrap();
         assert_eq!(mtime, SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    }
+
+    #[test]
+    fn extract_asks_about_existing_files() {
+        use crate::ops::tests::Scripted;
+        use crate::ops::{OnConflict, OnError};
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("t.zip");
+        make_zip(&zip);
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("docs/2024")).unwrap();
+        fs::write(out.join("readme.txt"), b"mine").unwrap();
+        fs::write(out.join("docs/2024/report.txt"), b"mine too").unwrap();
+
+        // Overwrite one, skip the other.
+        let mut r = Scripted { conflicts: [OnConflict::Overwrite, OnConflict::Skip].into(), ..Default::default() };
+        let rep = extract(&zip, &["readme.txt".into(), "docs".into()], &out, &mut r);
+        assert_eq!(r.asked_conflicts.len(), 2);
+        assert_eq!((rep.files, rep.skipped), (1, 1));
+        let overwritten = &r.asked_conflicts[0];
+        assert_ne!(fs::read(overwritten).unwrap(), b"mine");
+
+        // Cancel at the first question: nothing more is written.
+        let fresh = dir.path().join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join("readme.txt"), b"mine").unwrap();
+        let mut r = Scripted { conflicts: [OnConflict::Cancel].into(), errors: [OnError::Skip].into(), ..Default::default() };
+        let rep = extract(&zip, &["readme.txt".into(), "docs".into()], &fresh, &mut r);
+        assert!(rep.cancelled);
+        assert_eq!(fs::read(fresh.join("readme.txt")).unwrap(), b"mine");
     }
 
     #[test]
@@ -620,7 +651,7 @@ mod tests {
         assert_eq!((e.name.as_str(), e.size), ("notes.txt", 11));
         let out = dir.path().join("o");
         fs::create_dir(&out).unwrap();
-        extract(&gz, &["notes.txt".into()], &out, false, &mut NoProgress);
+        extract(&gz, &["notes.txt".into()], &out, &mut NoProgress);
         assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "plain notes");
     }
 }
