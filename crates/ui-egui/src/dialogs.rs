@@ -20,13 +20,44 @@ pub enum Sources {
 }
 
 pub enum Dialog {
-    Transfer { mv: bool, sources: Sources, summary: String, dest: String, overwrite: bool },
-    Extract { archives: Vec<PathBuf>, summary: String, dest: String, own_folder: bool, overwrite: bool },
-    Mkdir { dir: PathBuf, name: String },
-    Rename { src: PathBuf, name: String },
-    Delete { paths: Vec<PathBuf>, permanent: bool, summary: String },
-    Message { title: String, text: String },
+    Transfer {
+        mv: bool,
+        sources: Sources,
+        summary: String,
+        dest: String,
+        overwrite: bool,
+    },
+    Extract {
+        archives: Vec<PathBuf>,
+        summary: String,
+        dest: String,
+        own_folder: bool,
+        overwrite: bool,
+    },
+    Mkdir {
+        dir: PathBuf,
+        name: String,
+    },
+    Rename {
+        src: PathBuf,
+        name: String,
+    },
+    Delete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+        summary: String,
+    },
+    Message {
+        title: String,
+        text: String,
+    },
+    /// The bookmarks manager.
     Bookmarks,
+    /// Ctrl+D: a small list of bookmarks at `anchor`, with "Manage bookmarks…" last.
+    QuickBookmarks {
+        selected: usize,
+        anchor: egui::Pos2,
+    },
     Settings(Box<Settings>),
 }
 
@@ -36,6 +67,10 @@ pub enum Outcome {
     Confirm,
     /// Bookmarks: go to this folder.
     GoTo(PathBuf),
+    /// Quick bookmarks: open the manager.
+    Manage,
+    /// Quick bookmarks: bookmark the current folder.
+    AddCurrent,
 }
 
 pub struct Env<'a> {
@@ -46,8 +81,10 @@ pub struct Env<'a> {
 
 /// `fresh` is true on the first frame, to focus the text field.
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, fresh: bool, env: Env<'_>) -> Outcome {
-    if let Dialog::Bookmarks = dialog {
-        return bookmarks_window(ctx, env.bookmarks, env.current);
+    match dialog {
+        Dialog::Bookmarks => return bookmarks_window(ctx, env.bookmarks, env.current),
+        Dialog::QuickBookmarks { selected, anchor } => return quick_bookmarks(ctx, env.bookmarks, env.current, selected, *anchor),
+        _ => {}
     }
     let resp = egui::Modal::new(Id::new("cc_dialog")).show(ctx, |ui| {
         ui.set_min_width(460.0);
@@ -109,7 +146,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, fresh: bool, env: Env<'_>)
                 }
             }
             Dialog::Settings(draft) => out = settings_ui(ui, draft, env.fonts),
-            Dialog::Bookmarks => {}
+            Dialog::Bookmarks | Dialog::QuickBookmarks { .. } => {}
         }
         out
     });
@@ -143,21 +180,139 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> Outcome {
     out
 }
 
-/// Bookmarks: a resizable window (names and paths need room).
+/// The quick bookmarks list: the bookmarks, "Add current folder" and "Manage bookmarks…".
+/// ↑ ↓ and Enter, a click, a digit (bookmarks) or A (add) picks; Esc or a click outside closes.
+fn quick_bookmarks(
+    ctx: &egui::Context,
+    bookmarks: &[Bookmark],
+    current: Option<&Path>,
+    selected: &mut usize,
+    anchor: egui::Pos2,
+) -> Outcome {
+    let n = bookmarks.len();
+    // Entry indices: bookmarks 0..n, then "add" (only when the folder is not bookmarked yet), then "manage".
+    let (add, manage) = (n, n + 1);
+    let can_add = current.is_some_and(|dir| !bookmarks.iter().any(|b| b.path == dir));
+    let order: Vec<usize> = (0..n).chain(can_add.then_some(add)).chain([manage]).collect();
+    let (up, down, enter, escape, digit, add_key) = ctx.input(|i| {
+        const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        (
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::Escape),
+            DIGITS.iter().position(|k| i.key_pressed(*k)),
+            i.key_pressed(Key::A),
+        )
+    });
+    let pos = order.iter().position(|i| i == selected).unwrap_or(0);
+    if up {
+        *selected = order[(pos + order.len() - 1) % order.len()];
+    } else if down {
+        *selected = order[(pos + 1) % order.len()];
+    } else if !order.contains(selected) {
+        *selected = order[0];
+    }
+    let pick = |i: usize| match i {
+        i if i < n => Outcome::GoTo(bookmarks[i].path.clone()),
+        i if i == add => Outcome::AddCurrent,
+        _ => Outcome::Manage,
+    };
+    let mut out = Outcome::Open;
+    if let Some(d) = digit.filter(|d| *d < n) {
+        out = pick(d);
+    } else if add_key && can_add {
+        out = Outcome::AddCurrent;
+    } else if enter {
+        out = pick(*selected);
+    } else if escape {
+        out = Outcome::Cancel;
+    }
+
+    let folder_name =
+        current.map(|dir| dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string()));
+    let add_label = match &folder_name {
+        Some(name) if can_add => format!("Add \"{name}\""),
+        Some(_) => "Current folder is bookmarked".to_string(),
+        None => String::new(),
+    };
+
+    let area = egui::Area::new(Id::new("cc_quick_bookmarks")).order(egui::Order::Foreground).fixed_pos(anchor).show(ctx, |ui| {
+        egui::Frame::menu(ui.style()).show(ui, |ui| {
+            let labels: Vec<String> =
+                bookmarks.iter().map(|b| if b.name.trim().is_empty() { b.path.display().to_string() } else { b.name.clone() }).collect();
+            // As wide as the longest entry (plus its key), within limits.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let longest = labels
+                .iter()
+                .map(String::as_str)
+                .chain(["Manage bookmarks…", add_label.as_str()])
+                .map(|s| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x))
+                .fold(0.0, f32::max);
+            let width = (longest + 48.0).clamp(180.0, 480.0);
+            ui.set_width(width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let entry = |text: String, key: &str, selected: bool| {
+                egui::Button::new(text)
+                    .selected(selected)
+                    .frame_when_inactive(selected)
+                    .right_text(RichText::new(key).weak())
+                    .min_size(egui::vec2(width, 0.0))
+            };
+            let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            let sel = *selected;
+            let mut hovered_entry = None;
+            let mut row = |ui: &mut egui::Ui, button: egui::Button<'_>, index: usize, enabled: bool, hover: String| {
+                let r = ui.add_enabled(enabled, button);
+                let r = if hover.is_empty() { r } else { r.on_hover_text(hover) };
+                if r.hovered() && moved {
+                    hovered_entry = Some(index);
+                }
+                if r.clicked() {
+                    out = pick(index);
+                }
+            };
+            for (i, (b, label)) in bookmarks.iter().zip(labels).enumerate() {
+                let key = if i < 9 { format!("{}", i + 1) } else { String::new() };
+                row(ui, entry(label, &key, i == sel), i, true, b.path.display().to_string());
+            }
+            if bookmarks.is_empty() {
+                ui.label(RichText::new("No bookmarks yet").weak());
+            }
+            ui.separator();
+            if let Some(dir) = current {
+                row(ui, entry(add_label.clone(), "A", sel == add), add, can_add, dir.display().to_string());
+            }
+            row(ui, entry("Manage bookmarks…".into(), "", sel == manage), manage, true, String::new());
+            if let Some(i) = hovered_entry {
+                *selected = i;
+            }
+        });
+    });
+    // A press anywhere else closes the list.
+    let press = ctx.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
+    if matches!(out, Outcome::Open) && press.is_some_and(|p| !area.response.rect.contains(p)) {
+        out = Outcome::Cancel;
+    }
+    out
+}
+
+/// The bookmarks manager: rename, reorder, remove, add.
 fn bookmarks_window(ctx: &egui::Context, bookmarks: &mut Vec<Bookmark>, current: Option<&Path>) -> Outcome {
     let mut out = Outcome::Open;
     let mut open = true;
-    egui::Window::new("Bookmarks")
+    // Sized to its content: nothing in it may depend on the available width, or the window would
+    // widen itself a little every frame.
+    let screen = ctx.content_rect();
+    egui::Window::new("Manage bookmarks")
         .id(Id::new("cc_bookmarks_window"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(true)
-        .default_size([760.0, 420.0])
-        .min_size([420.0, 200.0])
+        .resizable(false)
+        .max_width(screen.width() * 0.9)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
+        .default_pos(screen.center())
         .show(ctx, |ui| {
-            ui.set_min_size(ui.available_size());
             ui.label(RichText::new("Click a path to go there, or press its number. Names can be edited.").small());
             ui.add_space(4.0);
             const DIGITS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -168,48 +323,51 @@ fn bookmarks_window(ctx: &egui::Context, bookmarks: &mut Vec<Bookmark>, current:
             };
             let mut remove = None;
             let mut swap = None;
-            let footer_h = 34.0;
-            let name_w = (ui.available_width() * 0.3).clamp(140.0, 320.0);
-            egui::ScrollArea::vertical().max_height((ui.available_height() - footer_h).max(60.0)).auto_shrink([false, true]).show(
-                ui,
-                |ui| {
-                    // Rows with explicit widths (a Grid would shrink the name fields).
-                    let n = bookmarks.len();
-                    let row_h = ui.spacing().interact_size.y;
-                    for (i, b) in bookmarks.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([18.0, row_h], egui::Label::new(if i < 9 { format!("{}", i + 1) } else { String::new() }));
-                            ui.add_sized([name_w, row_h], egui::TextEdit::singleline(&mut b.name).hint_text("name"));
-                            let path_w = (ui.available_width() - 84.0).max(120.0);
-                            let link = ui
-                                .allocate_ui_with_layout(
-                                    egui::vec2(path_w, row_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(path_w);
-                                        ui.add(egui::Link::new(b.path.display().to_string()))
-                                    },
+            // Column widths from the content: the longest name, and the longest path.
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let ctx2 = ui.ctx().clone();
+            let text_w = |s: &str| ctx2.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x);
+            let name_w = bookmarks.iter().map(|b| text_w(&b.name)).fold(0.0, f32::max).clamp(140.0, 360.0) + 12.0;
+            let path_w = bookmarks.iter().map(|b| text_w(&b.path.display().to_string())).fold(0.0, f32::max).clamp(120.0, 900.0);
+            egui::ScrollArea::vertical().max_height(screen.height() * 0.6).auto_shrink([true, true]).show(ui, |ui| {
+                // Rows with explicit widths (a Grid would shrink the name fields).
+                let n = bookmarks.len();
+                let row_h = ui.spacing().interact_size.y;
+                for (i, b) in bookmarks.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([18.0, row_h], egui::Label::new(if i < 9 { format!("{}", i + 1) } else { String::new() }));
+                        ui.add_sized([name_w, row_h], egui::TextEdit::singleline(&mut b.name).hint_text("name"));
+                        let link = ui
+                            .allocate_ui_with_layout(egui::vec2(path_w, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_width(path_w);
+                                let color = ui.visuals().hyperlink_color;
+                                ui.add(
+                                    egui::Label::new(RichText::new(b.path.display().to_string()).color(color))
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
                                 )
-                                .inner;
-                            if link.clicked() || digit == Some(i + 1) {
-                                out = Outcome::GoTo(b.path.clone());
-                            }
-                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
-                                swap = Some(i - 1);
-                            }
-                            if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).clicked() {
-                                swap = Some(i);
-                            }
-                            if ui.small_button("✖").on_hover_text("Remove").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    }
-                    if bookmarks.is_empty() {
-                        ui.label("No bookmarks yet.");
-                    }
-                },
-            );
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            })
+                            .inner
+                            .on_hover_text(b.path.display().to_string());
+                        if link.clicked() || digit == Some(i + 1) {
+                            out = Outcome::GoTo(b.path.clone());
+                        }
+                        if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).clicked() {
+                            swap = Some(i - 1);
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).clicked() {
+                            swap = Some(i);
+                        }
+                        if ui.small_button("✖").on_hover_text("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                if bookmarks.is_empty() {
+                    ui.label("No bookmarks yet.");
+                }
+            });
             if let Some(i) = swap {
                 bookmarks.swap(i, i + 1);
             }

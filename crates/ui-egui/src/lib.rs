@@ -14,7 +14,7 @@
 //! | Ctrl+← / Ctrl+→ | show the folder under the cursor (or the current one) in the left / right panel |
 //! | Ctrl+↑ / Ctrl+Shift+↑ | open the folder under the cursor in a new tab / in a new tab on the other side |
 //! | Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+Tab | new tab, close tab, next / previous tab |
-//! | Ctrl+D | bookmarks |
+//! | Ctrl+D | bookmarks list (↑ ↓ Enter or 1–9; the last entry opens the manager) |
 //! | F3, Ctrl+Q (Control key), F4 | internal viewer, quick view, edit |
 //! | F5, F6, Shift+F6, F7 | copy, move, rename, new folder |
 //! | Alt+F9 / Ctrl+Shift+E | extract archives |
@@ -86,6 +86,8 @@ pub struct CommanderApp {
     fonts: Option<FontLoader>,
     /// Scan system fonts (off in headless tests).
     load_system_fonts: bool,
+    /// Write settings to disk (off in tests, which must never touch the user's settings).
+    persist: bool,
     watcher: Option<DirWatcher>,
     last_auto_refresh: Instant,
     viewer: Option<Viewer>,
@@ -94,6 +96,8 @@ pub struct CommanderApp {
     cmdline_focus: bool,
     /// The cursor was last moved by keyboard: hide the mouse hover until the mouse moves.
     keyboard_nav: bool,
+    /// Where each panel was drawn (to anchor popups to the active one).
+    panel_rects: [egui::Rect; 2],
 }
 
 impl CommanderApp {
@@ -123,6 +127,7 @@ impl CommanderApp {
             style_dirty: true,
             fonts: None,
             load_system_fonts: true,
+            persist: true,
             watcher: None,
             last_auto_refresh: Instant::now(),
             viewer: None,
@@ -130,12 +135,20 @@ impl CommanderApp {
             cmdline: String::new(),
             cmdline_focus: false,
             keyboard_nav: false,
+            panel_rects: [egui::Rect::NOTHING; 2],
         }
     }
 
-    /// Without the system font scan and file watching (headless tests: deterministic, fast).
+    /// Without the system font scan, file watching and saving settings (headless tests:
+    /// deterministic, fast, and the user's settings file is never written).
     pub fn without_system_services(mut self) -> Self {
         self.load_system_fonts = false;
+        self.without_saving()
+    }
+
+    /// Never write the settings file (tests).
+    pub fn without_saving(mut self) -> Self {
+        self.persist = false;
         self
     }
 
@@ -248,6 +261,9 @@ impl CommanderApp {
 
     fn save_settings(&mut self) {
         self.store_session();
+        if !self.persist {
+            return;
+        }
         if let Err(e) = self.settings.save() {
             self.status = format!("Settings could not be saved: {e}");
         }
